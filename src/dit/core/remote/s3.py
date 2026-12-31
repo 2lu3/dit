@@ -119,16 +119,34 @@ class S3Remote(Remote):
         *,
         on_checked: Callable[[str], None] | None = None,
     ) -> dict[str, bool]:
-        """対象 prefix の一覧を取得し、重複ハッシュをまとめて存在確認する."""
+        """重複ハッシュをまとめ、上限内で存在確認を並列に実行する."""
         hashes = dict.fromkeys(content_hashes)
         if not hashes:
             return {}
-        present = set(self.list_hashes())
+        # 一覧取得は保存先の全件数に比例して遅くなるため、対象のハッシュだけを個別に確認する。
+        workers = min(self._transfer.max_concurrency, len(hashes))
+        remaining = iter(hashes)
         results: dict[str, bool] = {}
-        for content_hash in hashes:
-            results[content_hash] = content_hash in present
-            if on_checked is not None:
-                on_checked(content_hash)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            pending: dict[Future[bool], str] = {}
+
+            def submit_batch(count: int) -> None:
+                for content_hash in islice(remaining, count):
+                    pending[executor.submit(self.exists, content_hash)] = content_hash
+
+            try:
+                submit_batch(workers)
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        content_hash = pending.pop(future)
+                        results[content_hash] = future.result()
+                        if on_checked is not None:
+                            on_checked(content_hash)
+                    submit_batch(len(done))
+            finally:
+                for future in pending:
+                    future.cancel()
         return results
 
     def upload(
