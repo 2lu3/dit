@@ -246,23 +246,24 @@ def test_download_staging_does_not_overwrite_another_destination(tmp_path: Path)
 
 
 @mock_aws
-def test_bulk_exists_checks_deduplicate_and_refresh_present_and_missing():
+@pytest.mark.parametrize("concurrency", [None, 1, 2])
+def test_bulk_exists_checks_deduplicate_within_request_limit(monkeypatch, concurrency):
+    if concurrency is not None:
+        monkeypatch.setenv("DIT_TRANSFER_CONCURRENCY", str(concurrency))
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket="test-bucket")
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
     hashes = [f"blake3:{i:064x}" for i in range(4)]
     for content_hash in hashes[:2]:
         client.put_object(Bucket="test-bucket", Key=remote.object_key(content_hash), Body=b"data")
-    requests = []
+    capture = _RequestsInFlight(concurrency or len(hashes))
 
-    def before_list(**kwargs):
-        requests.append(kwargs["params"]["query_string"])
+    def unexpected_list(**kwargs):
+        pytest.fail("bulk checks must not list the whole prefix")
 
-    def unexpected_head(**kwargs):
-        pytest.fail("bulk checks must not issue HEAD requests")
-
-    remote._client.meta.events.register("before-call.s3.ListObjectsV2", before_list)
-    remote._client.meta.events.register("before-call.s3.HeadObject", unexpected_head)
+    remote._client.meta.events.register("before-call.s3.HeadObject", capture.before)
+    remote._client.meta.events.register("after-call.s3.HeadObject", capture.after)
+    remote._client.meta.events.register("before-call.s3.ListObjectsV2", unexpected_list)
     checked = []
     main_thread = threading.get_ident()
 
@@ -273,32 +274,58 @@ def test_bulk_exists_checks_deduplicate_and_refresh_present_and_missing():
     results = remote.exists_many([*hashes, *hashes], on_checked=report)
 
     assert results == dict(zip(hashes, [True, True, False, False], strict=True))
-    assert len(requests) == 1
-    assert requests[0]["prefix"] == "md/files/blake3/"
     assert sorted(checked) == hashes
+    assert capture.count == len(hashes)
+    assert capture.peak == (concurrency or len(hashes))
+    assert capture.active == 0
 
+    # 確認結果は保存せず、次の呼び出しで保存先を確認し直す。
     client.delete_object(Bucket="test-bucket", Key=remote.object_key(hashes[0]))
     assert remote.exists_many([hashes[0]]) == {hashes[0]: False}
-    assert len(requests) == 2
+    assert capture.count == len(hashes) + 1
+
+
+def test_bulk_exists_checks_report_progress_before_all_checks_finish(monkeypatch):
+    monkeypatch.setenv("DIT_TRANSFER_CONCURRENCY", "2")
+    remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
+    hashes = [f"blake3:{i:064x}" for i in range(2)]
+    first_reported = threading.Event()
+
+    def head(**kwargs):
+        if kwargs["Key"] == remote.object_key(hashes[1]):
+            assert first_reported.wait(timeout=5), "progress waited for every check"
+        return {}
+
+    monkeypatch.setattr(remote._client, "head_object", head)
+    checked = []
+
+    def report(content_hash):
+        checked.append(content_hash)
+        first_reported.set()
+
+    remote.exists_many(hashes, on_checked=report)
+
+    assert checked == hashes
 
 
 @pytest.mark.parametrize("error", ["permission", "connection"])
 def test_bulk_exists_checks_propagate_errors(monkeypatch, error):
+    monkeypatch.setenv("DIT_TRANSFER_CONCURRENCY", "2")
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
     calls = []
 
-    def fail_list(**kwargs):
-        calls.append(kwargs["Prefix"])
+    def fail_head(**kwargs):
+        calls.append(kwargs["Key"])
         if error == "connection":
             raise EndpointConnectionError(endpoint_url="https://storage.invalid")
-        raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "ListObjectsV2")
+        raise ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "HeadObject")
 
-    monkeypatch.setattr(remote._client, "list_objects_v2", fail_list)
+    monkeypatch.setattr(remote._client, "head_object", fail_head)
     checked = []
-    with pytest.raises(RemoteError, match="failed to list"):
+    with pytest.raises(RemoteError, match="failed to head"):
         remote.exists_many([f"blake3:{i:064x}" for i in range(10)], on_checked=checked.append)
 
-    assert len(calls) == 1
+    assert len(calls) <= 2
     assert checked == []
 
 
@@ -314,7 +341,7 @@ def test_empty_exists_check_does_not_request_remote(monkeypatch):
 
 
 @mock_aws
-def test_bulk_exists_checks_all_pages_within_prefix(monkeypatch):
+def test_list_hashes_reads_all_pages_within_prefix(monkeypatch):
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket="test-bucket")
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
@@ -338,7 +365,7 @@ def test_bulk_exists_checks_all_pages_within_prefix(monkeypatch):
 
     monkeypatch.setattr(remote._client, "list_objects_v2", small_pages)
 
-    assert remote.exists_many(hashes) == dict.fromkeys(hashes[:4], True) | {hashes[4]: False}
+    assert sorted(remote.list_hashes()) == hashes[:4]
     assert len(calls) == 3
     assert "ContinuationToken" not in calls[0]
     assert calls[1]["ContinuationToken"]
@@ -346,10 +373,9 @@ def test_bulk_exists_checks_all_pages_within_prefix(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["missing_token", "repeated_token", "second_page"])
-def test_bulk_exists_checks_do_not_accept_incomplete_listing(monkeypatch, failure):
+def test_list_hashes_does_not_accept_incomplete_listing(monkeypatch, failure):
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
     calls = []
-    checked = []
 
     def incomplete_page(**kwargs):
         calls.append(kwargs)
@@ -363,9 +389,8 @@ def test_bulk_exists_checks_do_not_accept_incomplete_listing(monkeypatch, failur
     monkeypatch.setattr(remote._client, "list_objects_v2", incomplete_page)
 
     with pytest.raises(RemoteError):
-        remote.exists_many(["blake3:abc", "blake3:def"], on_checked=checked.append)
+        remote.list_hashes()
 
-    assert checked == []
     assert len(calls) <= 2
 
 

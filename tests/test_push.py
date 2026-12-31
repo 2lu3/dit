@@ -129,8 +129,8 @@ def test_push_reuses_hash_across_planning_upload_and_repeated_push(repo, monkeyp
     monkeypatch.setattr("dit.core.content.hash_file", hashing)
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
     monkeypatch.setattr("dit.core.sync_service.require_remote", lambda config: remote)
-    head = Mock(side_effect=AssertionError("push must use LIST instead of HEAD"))
-    monkeypatch.setattr(remote._client, "head_object", head)
+    listing = Mock(side_effect=AssertionError("push must not list the whole prefix"))
+    monkeypatch.setattr(remote._client, "list_objects_v2", listing)
 
     jobs = plan_push(repo)
     assert [job.path for job in jobs] == ["a.dcd"]
@@ -140,7 +140,7 @@ def test_push_reuses_hash_across_planning_upload_and_repeated_push(repo, monkeyp
     assert hashing.call_count == (0 if cache else 1)
     body = client.get_object(Bucket="test-bucket", Key=remote.object_key(digest))["Body"]
     assert body.read() == path.read_bytes()
-    head.assert_not_called()
+    listing.assert_not_called()
     with StatIndex(repo.index_db) as index:
         assert index.get("a.dcd").pushed_at is not None
 
@@ -231,20 +231,24 @@ def test_push_dry_run_does_not_upload_or_mark_pushed(repo, monkeypatch):
 
 
 @mock_aws
-def test_failed_listing_prevents_upload(repo, monkeypatch):
+def test_failed_existence_check_prevents_upload(repo, monkeypatch):
     boto3.client("s3", region_name="us-east-1").create_bucket(Bucket="test-bucket")
-    _file(repo)
+    _file(repo, "a.dcd", b"aaa")
+    _, denied_hash = _file(repo, "b.dcd", b"bbb")
     remote = S3Remote(RemoteConfig(bucket="test-bucket", prefix="md"))
     monkeypatch.setattr("dit.core.sync_service.require_remote", lambda config: remote)
+    original_head = remote._client.head_object
 
-    def fail_list(**kwargs):
-        raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
+    def fail_one_head(**kwargs):
+        if kwargs["Key"] == remote.object_key(denied_hash):
+            raise ClientError({"Error": {"Code": "403"}}, "HeadObject")
+        return original_head(**kwargs)
 
-    monkeypatch.setattr(remote._client, "list_objects_v2", fail_list)
+    monkeypatch.setattr(remote._client, "head_object", fail_one_head)
     upload = Mock()
     monkeypatch.setattr(remote, "upload_many", upload)
 
-    with pytest.raises(RemoteError, match="failed to list"):
+    with pytest.raises(RemoteError, match="failed to head"):
         run_push(repo)
     upload.assert_not_called()
 

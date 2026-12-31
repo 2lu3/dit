@@ -119,7 +119,7 @@ def test_sync_plan_preserves_decisions_with_bulk_checks(
 
 @mock_aws
 @pytest.mark.parametrize("plan", [plan_push, plan_sync])
-def test_plan_lists_remote_once_and_counts_duplicate_paths(tmp_path: Path, monkeypatch, plan):
+def test_plan_checks_distinct_hashes_and_counts_duplicate_paths(tmp_path: Path, monkeypatch, plan):
     client = boto3.client("s3", region_name="us-east-1")
     client.create_bucket(Bucket="test-bucket")
     (tmp_path / ".git").mkdir()
@@ -132,18 +132,18 @@ def test_plan_lists_remote_once_and_counts_duplicate_paths(tmp_path: Path, monke
     monkeypatch.setattr("dit.core.sync_service.require_remote", lambda config: remote)
     checked = []
 
-    def before_list(**kwargs):
-        checked.append(kwargs["params"]["query_string"])
+    def before_head(**kwargs):
+        checked.append(kwargs["params"]["url_path"])
 
-    def unexpected_head(**kwargs):
-        pytest.fail("bulk planning must not send per-object HEAD requests")
+    def unexpected_list(**kwargs):
+        pytest.fail("planning must not list the whole prefix")
 
-    remote._client.meta.events.register("before-call.s3.ListObjectsV2", before_list)
-    remote._client.meta.events.register("before-call.s3.HeadObject", unexpected_head)
+    remote._client.meta.events.register("before-call.s3.HeadObject", before_head)
+    remote._client.meta.events.register("before-call.s3.ListObjectsV2", unexpected_list)
     progress = _Progress()
 
     planned = plan(repo, progress=progress)
 
     assert len(planned) == (2 if plan is plan_push else 3)
-    assert len(checked) == 1
+    assert len(checked) == len(set(checked)) == 2
     assert (progress.total, progress.completed) == (3, 3)
